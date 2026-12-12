@@ -1,0 +1,75 @@
+# Пилотный стенд ML-ops: Airflow (оркестрация) + MLflow (трекинг + Registry) + Qdrant (векторное хранилище).
+# Для пилота намеренно минималистично: SequentialExecutor + sqlite, standalone-Airflow в одном контейнере.
+# Для «серьёзного» варианта — официальный docker-compose Apache Airflow (см. README).
+services:
+
+  airflow:
+    image: apache/airflow:2.10.5-python3.12
+    container_name: ml-ops-airflow
+    command: airflow standalone   # db migrate + admin user + scheduler + webserver в одном контейнере
+    environment:
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+      _PIP_ADDITIONAL_REQUIREMENTS: "mlflow qdrant-client"   # доустановка в DAG-контейнер при старте
+      MLFLOW_TRACKING_URI: "http://mlflow:5000"
+      QDRANT_URL: "http://qdrant:6333"
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"           # on_failure_callback → Telegram (опция)
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./data:/opt/toydata          # toy-документы + state-файл инкрементальности
+      # ВАЖНО: AIRFLOW_HOME в образе = /opt/airflow, там же лежат airflow.db и logs/.
+      # Первая версия монтировала volume в /root/airflow — путь никак не связан с AIRFLOW_HOME,
+      # поэтому БД и логи НЕ переживали пересоздание контейнера (история ранов в UI обнулялась).
+      # Монтируем именно AIRFLOW_HOME; bind ./dags на /opt/airflow/dags остаётся поверх (nested mount).
+      - airflow-home:/opt/airflow
+      # MLflow 3.x: клиент логирует артефакты напрямую по пути artifact_location
+      # («/mlflow-data/...») со своего filesystem — поэтому тот же volume смонтирован и здесь.
+      # Права на запись выставляет сервер (chmod в команде mlflow-сервиса).
+      - mlflow-data:/mlflow-data
+    ports:
+      # Хост-порт 8080 занят wslrelay (WSL) — Airflow выведен на 8085.
+      # Внутри контейнера webserver по-прежнему слушает 8080 (standalone).
+      - "8085:8080"
+    depends_on:
+      - mlflow
+      - qdrant
+    restart: unless-stopped
+
+  mlflow:
+    image: python:3.12-slim
+    container_name: ml-ops-mlflow
+    # ВАЖНО: команда — списком, одной строкой, без переносов (folded-скаляр YAML
+    # оставлял \n, bash резал команду на части, и mlflow стартовал без --host).
+    # mkdir+chmod: artifacts-директория должна быть записываема и пользователю
+    # airflow-контейнера (shared volume см. выше).
+    command:
+      - sh
+      - -c
+      - mkdir -p /mlflow-data/artifacts && chmod -R 777 /mlflow-data && pip install --quiet mlflow && exec mlflow server --backend-store-uri sqlite:////mlflow-data/mlflow.db --default-artifact-root /mlflow-data/artifacts --host 0.0.0.0 --port 5000 --serve-artifacts --allowed-hosts localhost,localhost:15000,127.0.0.1,127.0.0.1:15000,mlflow,mlflow:5000
+    volumes:
+      - mlflow-data:/mlflow-data     # БД + артефакты переживают пересоздание контейнера
+      - pip-cache:/root/.cache/pip   # кэш pip: повторный старт без скачивания
+    ports:
+      - "15000:5000"
+    restart: unless-stopped
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    container_name: ml-ops-qdrant
+    volumes:
+      - qdrant-data:/qdrant/storage
+    ports:
+      # Хост-порт 6333/6334 занят нативным Qdrant другого проекта (D:\Projects\1C_RAG_Configs\...\qdrant.exe,
+      # слушает 127.0.0.1:6333/6334). Docker публиковал 0.0.0.0:6333 и перехватывал `localhost:6333`
+      # (Windows резолвит localhost в ::1 раньше, чем 127.0.0.1), из-за чего чужой стенд видел наш toy-стенд.
+      # Поэтому лабораторный Qdrant выведен на 6335 (http) / 6336 (grpc). Внутри compose адрес прежний: qdrant:6333.
+      - "6335:6333"
+      - "6336:6334"
+    restart: unless-stopped
+
+volumes:
+  airflow-home:
+  mlflow-data:
+  pip-cache:
+  qdrant-data:
